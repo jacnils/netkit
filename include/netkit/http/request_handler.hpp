@@ -27,6 +27,7 @@
 #include <netkit/body/async_stream_body.hpp>
 #include <netkit/body/async_chunked_body.hpp>
 #include <netkit/body/chunked_body.hpp>
+#include <netkit/http/header.hpp>
 #include <netkit/stream/utility.hpp>
 
 namespace netkit::http::server {
@@ -104,66 +105,26 @@ namespace netkit::http::server {
         [[nodiscard]] static std::unordered_map<std::string, std::string>
         get_headers(const std::string& header_part) {
 	        std::unordered_map<std::string, std::string> headers_map;
-
-	        auto trim = [](std::string& s) {
-	            auto start = s.find_first_not_of(" \t");
-
-	            if (start == std::string::npos) {
-	                s.clear();
-	                return;
-	            }
-
-	            auto end = s.find_last_not_of(" \t");
-
-	            s = s.substr(start, end - start + 1);
-	        };
-
-	        auto lowercase = [](std::string& s) {
-	            std::ranges::transform(
-                    s,
-                    s.begin(),
-                    [](unsigned char c) {
-                        return static_cast<char>(std::tolower(c));
-                    }
-                );
-	        };
-
-	        std::istringstream hs(header_part);
-	        std::string line;
-
-	        while (std::getline(hs, line)) {
-	            if (!line.empty() && line.back() == '\r')
-	                line.pop_back();
-
-	            if (line.empty())
-	                break;
-
-	            auto colon = line.find(':');
-
-	            if (colon == std::string::npos)
-	                continue;
-
-	            auto key = line.substr(0, colon);
-	            auto value = line.substr(colon + 1);
-
-	            trim(key);
-	            trim(value);
-
-	            lowercase(key);
-
-	            headers_map[key] = value;
-	        }
+            for (const auto& header : netkit::http::parse_headers(header_part))
+                headers_map[header.name.value()] = header.value;
 
 	        return headers_map;
 	    }
 
-    	struct status_line {
+        struct status_line {
 	    	std::string method{"GET"};
 	    	std::string path{"/"};
 	    	std::string http_version{"HTTP/1.1"};
 	    };
 
-    	status_line get_status_line(const std::string& header_part) const {
+        struct parsed_request_headers {
+            std::unordered_map<std::string, std::string> headers;
+            status_line request_line;
+            bool is_chunked{false};
+            std::size_t content_length{0};
+        };
+
+        static status_line get_status_line(const std::string& header_part) {
     		status_line line{};
     		std::istringstream hs(header_part);
     		std::string first_line{};
@@ -174,6 +135,284 @@ namespace netkit::http::server {
     		}
     		return line;
     	}
+
+        static parsed_request_headers parse_request_headers(const std::string& header_part) {
+            parsed_request_headers parsed;
+            parsed.headers = get_headers(header_part);
+            parsed.request_line = get_status_line(header_part);
+
+            if (const auto encoding = parsed.headers.find("transfer-encoding");
+                encoding != parsed.headers.end())
+                parsed.is_chunked = encoding->second.find("chunked") != std::string::npos;
+
+            if (const auto length = parsed.headers.find("content-length");
+                length != parsed.headers.end()) {
+                try {
+                    parsed.content_length = std::stoull(length->second);
+                }
+                catch (...) {
+                    throw parsing_error("invalid Content-Length");
+                }
+            }
+
+            return parsed;
+        }
+
+        template <typename Request>
+        bool prepare_request(
+            Request& req,
+            const status_line& request_line,
+            const std::unordered_map<std::string, std::string>& header_map,
+            std::string ip_address,
+            server_settings& settings,
+            std::string& session_id,
+            bool& session_id_found,
+            bool& erase_associated) const
+        {
+            req.ip_address = std::move(ip_address);
+            if (!netkit::network::is_ipv4(req.ip_address) && !netkit::network::is_ipv6(req.ip_address))
+                throw parsing_error("invalid IP address: " + req.ip_address);
+
+            if (std::ranges::find(settings.blacklisted_ips, req.ip_address) != settings.blacklisted_ips.end())
+                return false;
+
+            req.version = request_line.http_version == "HTTP/1.0" ? 10 : 11;
+
+            const auto& full_path = request_line.path;
+            if (full_path.empty() || full_path[0] != '/')
+                throw parsing_error("invalid path: " + full_path);
+
+            const auto query_pos = full_path.find('?');
+            if (query_pos != std::string::npos) {
+                req.endpoint = full_path.substr(0, query_pos);
+                req.query = netkit::utility::parse_fields(full_path.substr(query_pos + 1));
+            } else {
+                req.endpoint = full_path;
+            }
+
+            for (const auto& [name, value] : header_map) {
+                if (name == "content-type")
+                    req.content_type = value;
+                else if (name == "user-agent")
+                    req.user_agent = value;
+                else if (name == "cookie")
+                    req.cookies = get_cookies_from_request(value);
+            }
+
+            for (const auto& request_cookie : req.cookies) {
+                if (request_cookie.name == settings.session_cookie_name
+                    && !request_cookie.value.empty() && settings.enable_session) {
+                    session_id = request_cookie.value;
+                    session_id_found = true;
+                    break;
+                }
+            }
+
+            if (session_id_found) {
+                std::erase(session_id, '/');
+                const std::filesystem::path session_file =
+                    settings.session_directory + "/session_" + session_id + ".txt";
+                req.session = settings.read_from_session_file(session_file.string());
+                req.session_id = session_id;
+
+                if (!std::filesystem::exists(session_file)) {
+                    erase_associated = true;
+                    for (const auto& associated_cookie : settings.associated_session_cookies) {
+                        std::erase_if(req.cookies, [&associated_cookie](const cookie& cookie) {
+                            return cookie.name == associated_cookie;
+                        });
+                    }
+                    std::erase_if(req.cookies, [&settings](const cookie& cookie) {
+                        return cookie.name == settings.session_cookie_name;
+                    });
+                    req.session.clear();
+                    req.session_id.clear();
+                } else {
+                    req.session = settings.read_from_session_file(session_file.string());
+                    req.session_id = session_id;
+                }
+            }
+
+            return true;
+        }
+
+        template <typename Response>
+        std::string build_response_headers(
+            Response& response,
+            server_settings& settings,
+            std::string& session_id,
+            bool session_id_found,
+            bool erase_associated,
+            bool close) const
+        {
+            std::stringstream header_section;
+            header_section << "HTTP/1.1 " << response.http_status << " "
+                << netkit::http::get_message(response.http_status).value_or("Unknown") << "\r\n";
+
+            if (!response.content_type.empty())
+                header_section << "Content-Type: " << response.content_type << "\r\n";
+            if (!response.allow_origin.empty())
+                header_section << "Access-Control-Allow-Origin: " << response.allow_origin << "\r\n";
+            if (!response.location.empty())
+                header_section << "Location: " << response.location << "\r\n";
+
+            for (const auto& header : response.headers)
+                header_section << header.name << ": " << header.data << "\r\n";
+
+            if (response.redirection == redirect_type::temporary)
+                header_section << "Cache-Control: no-cache\r\n";
+            else if (response.redirection == redirect_type::permanent)
+                header_section << "Cache-Control: no-store\r\n";
+
+            if (!session_id_found && settings.enable_session) {
+                session_id = netkit::utility::generate_random_string();
+                response.cookies.push_back({
+                    .name = settings.session_cookie_name,
+                    .value = session_id,
+                    .expires = 0,
+                    .path = "/",
+                    .same_site = "Strict",
+                    .http_only = true,
+                    .secure = settings.session_is_secure
+                });
+            } else if (settings.enable_session) {
+                const std::string session_file = settings.session_directory + "/session_" + session_id + ".txt";
+                auto stored = settings.read_from_session_file(session_file);
+                for (const auto& [key, value] : response.session)
+                    stored[key] = value;
+                settings.write_to_session_file(session_file, stored);
+            }
+
+            for (const auto& response_cookie : response.cookies) {
+                std::string cookie_str = response_cookie.name + "=" + response_cookie.value + "; ";
+                if (response_cookie.expires != 0)
+                    cookie_str += "Expires="
+                        + netkit::utility::convert_unix_millis_to_gmt(response_cookie.expires) + "; ";
+                else
+                    cookie_str += "Expires=session; ";
+                if (response_cookie.http_only)
+                    cookie_str += "HttpOnly; ";
+                if (response_cookie.secure)
+                    cookie_str += "Secure; ";
+                if (!response_cookie.path.empty())
+                    cookie_str += "Path=" + response_cookie.path + "; ";
+                if (!response_cookie.domain.empty())
+                    cookie_str += "Domain=" + response_cookie.domain + "; ";
+                if (!response_cookie.same_site.empty()
+                    && (response_cookie.same_site == "Strict"
+                        || response_cookie.same_site == "Lax"
+                        || response_cookie.same_site == "None"))
+                    cookie_str += "SameSite=" + response_cookie.same_site + "; ";
+                for (const auto& attribute : response_cookie.attributes)
+                    cookie_str += attribute + "; ";
+                for (const auto& [name, value] : response_cookie.extra_attributes)
+                    cookie_str += name + "=" + value + "; ";
+                header_section << "Set-Cookie: " << cookie_str << "\r\n";
+            }
+
+            if (erase_associated) {
+                for (const auto& cookie : settings.associated_session_cookies)
+                    response.delete_cookies.push_back(cookie);
+            }
+
+            for (const auto& cookie : response.delete_cookies)
+                header_section << "Set-Cookie: " << cookie
+                    << "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; \r\n";
+
+            for (const auto& header : response.headers) {
+                if (header.name != "Content-Length")
+                    header_section << header.name << ": " << header.data << "\r\n";
+            }
+
+            if (close)
+                header_section << "Connection: close\r\n";
+
+            header_section << "Content-Length: " << response.body->size().value_or(0) << "\r\n\r\n";
+            return header_section.str();
+        }
+
+        static bool is_body_method(const std::string& method) {
+            return method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE";
+        }
+
+        static void ensure_session_callbacks(server_settings& settings) {
+            if (settings.read_from_session_file == nullptr)
+                settings.read_from_session_file = default_read_from_session_file;
+            if (settings.write_to_session_file == nullptr)
+                settings.write_to_session_file = default_write_to_session_file;
+        }
+
+        static void write_response_body(tcp::tcp_stream& client_sock, response& response) {
+            char buffer[4096];
+            while (true) {
+                auto result = response.body->read(buffer, sizeof(buffer));
+                using status_t = netkit::body::read_status;
+
+                switch (result.get_status()) {
+                case status_t::error:
+                    throw netkit::io_error("Body read error");
+                case status_t::timeout:
+                    continue;
+                case status_t::ok:
+                case status_t::eof: {
+                    const auto bytes = result.get_bytes_read();
+                    if (bytes > 0) {
+                        std::size_t total_sent = 0;
+                        while (total_sent < bytes) {
+                            auto [sent, write_status] = client_sock.write_all(std::span<const std::byte>(
+                                reinterpret_cast<const std::byte*>(buffer + total_sent), bytes - total_sent));
+                            if (write_status == netkit::stream::stream_status::error)
+                                throw netkit::socket_error("Socket write error");
+                            total_sent += sent;
+                        }
+                    }
+                    if (result.get_status() == status_t::eof)
+                        return;
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+
+        static netkit::io::task<void> write_response_body(
+            tcp::async_tcp_stream& client_sock,
+            async_response& response)
+        {
+            char buffer[4096];
+            while (true) {
+                auto result = co_await response.body->read(buffer, sizeof(buffer));
+                using status_t = netkit::body::read_status;
+
+                switch (result.get_status()) {
+                case status_t::error:
+                    throw netkit::io_error("Body read error");
+                case status_t::timeout:
+                    continue;
+                case status_t::ok:
+                case status_t::eof: {
+                    const auto bytes = result.get_bytes_read();
+                    if (bytes > 0) {
+                        std::size_t total_sent = 0;
+                        while (total_sent < bytes) {
+                            auto [sent, write_status] = co_await client_sock.write_all(std::span<const std::byte>(
+                                reinterpret_cast<const std::byte*>(buffer + total_sent), bytes - total_sent));
+                            if (write_status == netkit::stream::stream_status::error)
+                                throw netkit::socket_error("Socket write error");
+                            total_sent += sent;
+                        }
+                    }
+                    if (result.get_status() == status_t::eof)
+                        co_return;
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+
     public:
         netkit::io::task<void>
         handle(std::unique_ptr<tcp::async_tcp_stream> client_sock, server_settings& settings, const async_request_callback& callback) const override {
@@ -194,12 +433,7 @@ namespace netkit::http::server {
                     close = true;
                 }
 
-                if (settings.read_from_session_file == nullptr) {
-                    settings.read_from_session_file = default_read_from_session_file;
-                }
-                if (settings.write_to_session_file == nullptr) {
-                    settings.write_to_session_file = default_write_to_session_file;
-                }
+                ensure_session_callbacks(settings);
 
                 async_request req{};
                 auto [headers, overflow] = co_await stream::read_until(*client_sock, "\r\n\r\n");
@@ -207,29 +441,9 @@ namespace netkit::http::server {
                     co_return;
                 }
 
-                const auto header_map = get_headers(headers);
-
-                bool is_chunked = false;
-                std::size_t content_length = 0;
-
-                auto status_line = get_status_line(headers);
-                req.method = status_line.method;
-
-                if (header_map.contains("transfer-encoding")) {
-                    auto encoding = header_map.at("transfer-encoding");
-
-                    if (encoding.find("chunked") != std::string::npos)
-                        is_chunked = true;
-                }
-
-                if (header_map.contains("content-length")) {
-                    try {
-                        content_length = std::stoull(header_map.at("content-length"));
-                    }
-                    catch (...) {
-                        throw parsing_error("invalid Content-Length");
-                    }
-                }
+                auto parsed_headers = parse_request_headers(headers);
+                const auto& header_map = parsed_headers.headers;
+                req.method = parsed_headers.request_line.method;
 
                 if (header_map.contains("connection")) {
                     if (header_map.at("connection").find("close") != std::string::npos)
@@ -250,239 +464,42 @@ namespace netkit::http::server {
                     }
                 }
 
-                if (is_chunked && (req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE")) {
-                    req.headers = header_map;
-                    req.body = std::make_unique<netkit::body::async_chunked_body>(*client_sock, std::move(overflow));
-                } else if (req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE") {
-                	req.headers = header_map;
-                	req.body = std::make_unique<netkit::body::async_stream_body>(*client_sock, content_length, std::move(overflow));
-                } else {
-                    req.headers = header_map;
-                }
-
-                req.ip_address = client_sock->peer().get_ip();
-
-                if (!netkit::network::is_ipv4(req.ip_address) && !netkit::network::is_ipv6(req.ip_address)) {
-                    throw parsing_error("invalid IP address: " + req.ip_address);
-                }
-
-                if (std::ranges::find(settings.blacklisted_ips, req.ip_address) != settings.blacklisted_ips.end()) {
-                    co_return;
-                }
-
-                req.version = status_line.http_version == "HTTP/1.0" ? 10 : 11;
-
-                auto full_path = status_line.path;
-                if (full_path.empty() || full_path[0] != '/') {
-                    throw parsing_error("invalid path: " + full_path);
-                }
-                auto query_pos = full_path.find('?');
-                if (query_pos != std::string::npos) {
-                    req.endpoint = full_path.substr(0, query_pos);
-                    auto query_str = full_path.substr(query_pos + 1);
-                    req.query = netkit::utility::parse_fields(query_str);
-                } else {
-                    req.endpoint = full_path;
-                }
-
-            	  for (const auto& it : header_map) {
-                    if (it.first == "content-type") {
-                        req.content_type = it.second;
-                    } else if (it.first == "user-agent") {
-                        req.user_agent = it.second;
-                    } else if (it.first == "cookie") {
-                        req.cookies = get_cookies_from_request(it.second);
+                req.headers = header_map;
+                if (is_body_method(req.method)) {
+                    if (parsed_headers.is_chunked) {
+                        req.body = std::make_unique<netkit::body::async_chunked_body>(
+                            *client_sock, std::move(overflow));
+                    } else {
+                        req.body = std::make_unique<netkit::body::async_stream_body>(
+                            *client_sock, parsed_headers.content_length, std::move(overflow));
                     }
                 }
 
                 std::string session_id{};
                 bool session_id_found = false;
-                for (const auto& it : req.cookies) {
-                    if (it.name == settings.session_cookie_name && !it.value.empty() && settings.enable_session) {
-                        session_id = it.value;
-                        session_id_found = true;
-                        break;
-                    }
-                }
-
                 bool erase_associated = false;
-                if (session_id_found) {
-                    std::erase(session_id, '/');
-                    std::filesystem::path session_file = settings.session_directory + "/session_" + session_id + ".txt";
-                    req.session = settings.read_from_session_file(session_file.string());
-                    req.session_id = session_id;
-
-                    if (!std::filesystem::exists(session_file)) {
-                        erase_associated = true;
-                        for (const auto& it : settings.associated_session_cookies) {
-                            req.cookies.erase(
-                                std::remove_if(req.cookies.begin(), req.cookies.end(),
-                                               [&it](const cookie& cookie) {
-                                                   return cookie.name == it;
-                                               }),
-                                req.cookies.end()
-                            );
-                        }
-                        req.cookies.erase(
-                            std::remove_if(req.cookies.begin(), req.cookies.end(),
-                                           [this, &settings](const cookie& cookie) {
-                                               return cookie.name == settings.session_cookie_name;
-                                           }),
-                            req.cookies.end()
-                        );
-
-                        req.session.clear();
-                        req.session_id.clear();
-                    } else {
-                        req.session = settings.read_from_session_file(session_file.string());
-                        req.session_id = session_id;
-                    }
-                }
+                if (!prepare_request(
+                        req,
+                        parsed_headers.request_line,
+                        header_map,
+                        client_sock->peer().get_ip(),
+                        settings,
+                        session_id,
+                        session_id_found,
+                        erase_associated))
+                    co_return;
 
                 auto response = co_await callback(req);
-
-                std::stringstream header_section;
-
-                header_section << "HTTP/1.1 " << response.http_status << " " << netkit::http::get_message(response.http_status).value_or("Unknown") << "\r\n";
-
-                if (!response.content_type.empty()) header_section << "Content-Type: " << response.content_type << "\r\n";
-                if (!response.allow_origin.empty()) header_section << "Access-Control-Allow-Origin: " << response.allow_origin << "\r\n";
-                if (!response.location.empty()) {
-                    header_section << "Location: " << response.location << "\r\n";
-                }
-
-                if (!response.headers.empty()) {
-                    for (const auto& it : response.headers) {
-                        header_section << it.name << ": " << it.data << "\r\n";
-                    }
-                }
-
-                if (response.redirection == redirect_type::temporary) {
-                    header_section << "Cache-Control: no-cache\r\n";
-                } else if (response.redirection == redirect_type::permanent) {
-                    header_section << "Cache-Control: no-store\r\n";
-                }
-
-                if (!session_id_found && settings.enable_session) {
-                    session_id = netkit::utility::generate_random_string();
-                    response.cookies.push_back({.name = settings.session_cookie_name, .value = session_id, .expires = 0, .path = "/", .same_site = "Strict", .http_only = true, .secure = settings.session_is_secure});
-                } else if (settings.enable_session) {
-                    std::string session_file = settings.session_directory + "/session_" + session_id + ".txt";
-                    std::unordered_map<std::string, std::string> stored = settings.read_from_session_file(session_file);
-
-                    for (const auto& it : response.session) {
-                        stored[it.first] = it.second;
-                    }
-
-                    settings.write_to_session_file(session_file, stored);
-                }
-
-                for (const auto& it : response.cookies) {
-                    std::string cookie_str = it.name + "=" + it.value + "; ";
-                    if (it.expires != 0) {
-                        cookie_str += "Expires=" + netkit::utility::convert_unix_millis_to_gmt(it.expires) + "; ";
-                    } else {
-                        cookie_str += "Expires=session; ";
-                    }
-                    if (it.http_only) {
-                        cookie_str += "HttpOnly; ";
-                    }
-                    if (it.secure) {
-                        cookie_str += "Secure; ";
-                    }
-                    if (!it.path.empty()) {
-                        cookie_str += "Path=" + it.path + "; ";
-                    }
-                    if (!it.domain.empty()) {
-                        cookie_str += "Domain=" + it.domain + "; ";
-                    }
-                    if (!it.same_site.empty() && (it.same_site == "Strict" || it.same_site == "Lax" || it.same_site == "None")) {
-                        cookie_str += "SameSite=" + it.same_site + "; ";
-                    }
-                    for (const auto& attribute : it.attributes) {
-                        cookie_str += attribute + "; ";
-                    }
-                    for (const auto& attribute : it.extra_attributes) {
-                        cookie_str += attribute.first + "=" + attribute.second + "; ";
-                    }
-
-                    header_section << "Set-Cookie: " << cookie_str << "\r\n";
-                }
-
-                if (erase_associated) {
-                    for (const auto& it : settings.associated_session_cookies) {
-                        response.delete_cookies.push_back(it);
-                    }
-                }
-
-                for (const auto& it : response.delete_cookies) {
-                    std::string cookie_str = it + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ";
-                    header_section << "Set-Cookie: " << cookie_str << "\r\n";
-                }
+                auto header_section = build_response_headers(
+                    response, settings, session_id, session_id_found, erase_associated, close);
 
                 if (response.stop) {
                     co_return;
                 }
 
-                for (const auto& it : response.headers) {
-                    if (it.name == "Content-Length") {
-                        continue;
-                    }
-                    header_section << it.name << ": " << it.data << "\r\n";
-                }
-
-                if (close) {
-                    header_section << "Connection: close\r\n";
-                }
-
-            	header_section << "Content-Length: " << response.body->size().value_or(0) << "\r\n";
-                header_section << "\r\n";
-
-            	co_await client_sock->write_all(header_section.str());
-
-            	char buf[4096];
-
-            	while (true) {
-            		auto result = co_await response.body->read(buf, sizeof(buf));
-
-            		using status_t = netkit::body::read_status;
-
-            		switch (result.get_status()) {
-            		case status_t::error:
-            			throw netkit::io_error("Body read error");
-
-            		case status_t::timeout:
-            			continue;
-
-            		case status_t::ok:
-            		case status_t::eof: {
-            			auto bytes = result.get_bytes_read();
-
-            			if (bytes > 0) {
-            				std::size_t total_sent = 0;
-
-            				while (total_sent < bytes) {
-            					auto [sent, write_status] =
-            					    co_await client_sock->write_all(std::span<const std::byte>(
-                                        reinterpret_cast<const std::byte*>(buf + total_sent),
-                                    bytes - total_sent
-                                    ));
-
-            					if (write_status == netkit::stream::stream_status::error)
-            						throw netkit::socket_error("Socket write error");
-
-            					total_sent += sent;
-            				}
-            			}
-
-            			if (result.get_status() == status_t::eof)
-            				co_return; // done
-
-            			break;
-            		}
-                    default: break;
-                    }
-            	}
+                co_await client_sock->write_all(header_section);
+                co_await write_response_body(*client_sock, response);
+                co_return;
             }
 
             client_sock->close();
@@ -496,12 +513,7 @@ namespace netkit::http::server {
             bool close = false;
 
             while (!close) {
-                if (settings.read_from_session_file == nullptr) {
-                    settings.read_from_session_file = default_read_from_session_file;
-                }
-                if (settings.write_to_session_file == nullptr) {
-                    settings.write_to_session_file = default_write_to_session_file;
-                }
+                ensure_session_callbacks(settings);
 
                 request req{};
                 auto [headers, overflow] = netkit::stream::read_until(*client_sock, "\r\n\r\n");
@@ -509,29 +521,9 @@ namespace netkit::http::server {
                     return;
                 }
 
-                const auto header_map = get_headers(headers);
-
-                bool is_chunked = false;
-                std::size_t content_length = 0;
-
-                auto status_line = get_status_line(headers);
-                req.method = status_line.method;
-
-                if (header_map.contains("transfer-encoding")) {
-                    auto encoding = header_map.at("transfer-encoding");
-
-                    if (encoding.find("chunked") != std::string::npos)
-                        is_chunked = true;
-                }
-
-                if (header_map.contains("content-length")) {
-                    try {
-                        content_length = std::stoull(header_map.at("content-length"));
-                    }
-                    catch (...) {
-                        throw parsing_error("invalid Content-Length");
-                    }
-                }
+                auto parsed_headers = parse_request_headers(headers);
+                const auto& header_map = parsed_headers.headers;
+                req.method = parsed_headers.request_line.method;
 
                 if (header_map.contains("connection")) {
                     if (header_map.at("connection").find("close") != std::string::npos)
@@ -553,239 +545,42 @@ namespace netkit::http::server {
                     }
                 }
 
-                if (is_chunked && (req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE")) {
-                    req.headers = header_map;
-                    req.body = std::make_unique<netkit::body::chunked_body>(*client_sock, std::move(overflow));
-                } else if (req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE") {
-                	req.headers = header_map;
-                	req.body = std::make_unique<netkit::body::stream_body>(*client_sock, content_length, std::move(overflow));
-                } else {
-                    req.headers = header_map;
-                }
-				
-				req.ip_address = client_sock->peer().get_ip();
-
-                if (!netkit::network::is_ipv4(req.ip_address) && !netkit::network::is_ipv6(req.ip_address)) {
-                    throw parsing_error("invalid IP address: " + req.ip_address);
-                }
-
-                if (std::ranges::find(settings.blacklisted_ips, req.ip_address) != settings.blacklisted_ips.end()) {
-                    return;
-                }
-
-                req.version = status_line.http_version == "HTTP/1.0" ? 10 : 11;
-
-                auto full_path = status_line.path;
-                if (full_path.empty() || full_path[0] != '/') {
-                    throw parsing_error("invalid path: " + full_path);
-                }
-                auto query_pos = full_path.find('?');
-                if (query_pos != std::string::npos) {
-                    req.endpoint = full_path.substr(0, query_pos);
-                    auto query_str = full_path.substr(query_pos + 1);
-                    req.query = netkit::utility::parse_fields(query_str);
-                } else {
-                    req.endpoint = full_path;
-                }
-
-            	  for (const auto& it : header_map) {
-                    if (it.first == "content-type") {
-                        req.content_type = it.second;
-                    } else if (it.first == "user-agent") {
-                        req.user_agent = it.second;
-                    } else if (it.first == "cookie") {
-                        req.cookies = get_cookies_from_request(it.second);
+                req.headers = header_map;
+                if (is_body_method(req.method)) {
+                    if (parsed_headers.is_chunked) {
+                        req.body = std::make_unique<netkit::body::chunked_body>(
+                            *client_sock, std::move(overflow));
+                    } else {
+                        req.body = std::make_unique<netkit::body::stream_body>(
+                            *client_sock, parsed_headers.content_length, std::move(overflow));
                     }
                 }
 
                 std::string session_id{};
                 bool session_id_found = false;
-                for (const auto& it : req.cookies) {
-                    if (it.name == settings.session_cookie_name && !it.value.empty() && settings.enable_session) {
-                        session_id = it.value;
-                        session_id_found = true;
-                        break;
-                    }
-                }
-
                 bool erase_associated = false;
-                if (session_id_found) {
-                    std::erase(session_id, '/');
-                    std::filesystem::path session_file = settings.session_directory + "/session_" + session_id + ".txt";
-                    req.session = settings.read_from_session_file(session_file.string());
-                    req.session_id = session_id;
-
-                    if (!std::filesystem::exists(session_file)) {
-                        erase_associated = true;
-                        for (const auto& it : settings.associated_session_cookies) {
-                            req.cookies.erase(
-                                std::remove_if(req.cookies.begin(), req.cookies.end(),
-                                               [&it](const cookie& cookie) {
-                                                   return cookie.name == it;
-                                               }),
-                                req.cookies.end()
-                            );
-                        }
-                        req.cookies.erase(
-                            std::remove_if(req.cookies.begin(), req.cookies.end(),
-                                           [this, &settings](const cookie& cookie) {
-                                               return cookie.name == settings.session_cookie_name;
-                                           }),
-                            req.cookies.end()
-                        );
-
-                        req.session.clear();
-                        req.session_id.clear();
-                    } else {
-                        req.session = settings.read_from_session_file(session_file.string());
-                        req.session_id = session_id;
-                    }
-                }
+                if (!prepare_request(
+                        req,
+                        parsed_headers.request_line,
+                        header_map,
+                        client_sock->peer().get_ip(),
+                        settings,
+                        session_id,
+                        session_id_found,
+                        erase_associated))
+                    return;
 
                 auto response = callback(req);
-
-                std::stringstream header_section;
-
-                header_section << "HTTP/1.1 " << response.http_status << " " << netkit::http::get_message(response.http_status).value_or("Unknown") << "\r\n";
-
-                if (!response.content_type.empty()) header_section << "Content-Type: " << response.content_type << "\r\n";
-                if (!response.allow_origin.empty()) header_section << "Access-Control-Allow-Origin: " << response.allow_origin << "\r\n";
-                if (!response.location.empty()) {
-                    header_section << "Location: " << response.location << "\r\n";
-                }
-
-                if (!response.headers.empty()) {
-                    for (const auto& it : response.headers) {
-                        header_section << it.name << ": " << it.data << "\r\n";
-                    }
-                }
-
-                if (response.redirection == redirect_type::temporary) {
-                    header_section << "Cache-Control: no-cache\r\n";
-                } else if (response.redirection == redirect_type::permanent) {
-                    header_section << "Cache-Control: no-store\r\n";
-                }
-
-                if (!session_id_found && settings.enable_session) {
-                    session_id = netkit::utility::generate_random_string();
-                    response.cookies.push_back({.name = settings.session_cookie_name, .value = session_id, .expires = 0, .path = "/", .same_site = "Strict", .http_only = true, .secure = settings.session_is_secure});
-                } else if (settings.enable_session) {
-                    std::string session_file = settings.session_directory + "/session_" + session_id + ".txt";
-                    std::unordered_map<std::string, std::string> stored = settings.read_from_session_file(session_file);
-
-                    for (const auto& it : response.session) {
-                        stored[it.first] = it.second;
-                    }
-
-                    settings.write_to_session_file(session_file, stored);
-                }
-
-                for (const auto& it : response.cookies) {
-                    std::string cookie_str = it.name + "=" + it.value + "; ";
-                    if (it.expires != 0) {
-                        cookie_str += "Expires=" + netkit::utility::convert_unix_millis_to_gmt(it.expires) + "; ";
-                    } else {
-                        cookie_str += "Expires=session; ";
-                    }
-                    if (it.http_only) {
-                        cookie_str += "HttpOnly; ";
-                    }
-                    if (it.secure) {
-                        cookie_str += "Secure; ";
-                    }
-                    if (!it.path.empty()) {
-                        cookie_str += "Path=" + it.path + "; ";
-                    }
-                    if (!it.domain.empty()) {
-                        cookie_str += "Domain=" + it.domain + "; ";
-                    }
-                    if (!it.same_site.empty() && (it.same_site == "Strict" || it.same_site == "Lax" || it.same_site == "None")) {
-                        cookie_str += "SameSite=" + it.same_site + "; ";
-                    }
-                    for (const auto& attribute : it.attributes) {
-                        cookie_str += attribute + "; ";
-                    }
-                    for (const auto& attribute : it.extra_attributes) {
-                        cookie_str += attribute.first + "=" + attribute.second + "; ";
-                    }
-
-                    header_section << "Set-Cookie: " << cookie_str << "\r\n";
-                }
-
-                if (erase_associated) {
-                    for (const auto& it : settings.associated_session_cookies) {
-                        response.delete_cookies.push_back(it);
-                    }
-                }
-
-                for (const auto& it : response.delete_cookies) {
-                    std::string cookie_str = it + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ";
-                    header_section << "Set-Cookie: " << cookie_str << "\r\n";
-                }
+                auto header_section = build_response_headers(
+                    response, settings, session_id, session_id_found, erase_associated, close);
 
                 if (response.stop) {
                     return;
                 }
 
-                for (const auto& it : response.headers) {
-                    if (it.name == "Content-Length") {
-                        continue;
-                    }
-                    header_section << it.name << ": " << it.data << "\r\n";
-                }
-
-                if (close) {
-                    header_section << "Connection: close\r\n";
-                }
-
-            	header_section << "Content-Length: " << response.body->size().value_or(0) << "\r\n";
-                header_section << "\r\n";
-
-                client_sock->write_all(header_section.str());
-
-            	char buf[4096];
-
-            	while (true) {
-            		auto result = response.body->read(buf, sizeof(buf));
-
-            		using status_t = netkit::body::read_status;
-
-            		switch (result.get_status()) {
-            		case status_t::error:
-            			throw netkit::io_error("Body read error");
-
-            		case status_t::timeout:
-            			continue;
-
-            		case status_t::ok:
-            		case status_t::eof: {
-            			auto bytes = result.get_bytes_read();
-
-            			if (bytes > 0) {
-            				std::size_t total_sent = 0;
-
-            				while (total_sent < bytes) {
-            					auto [sent, write_status] =
-            					    client_sock->write_all(std::span<const std::byte>(
-                                        reinterpret_cast<const std::byte*>(buf + total_sent),
-                                    bytes - total_sent
-                                    ));
-
-            					if (write_status == netkit::stream::stream_status::error)
-            						throw netkit::socket_error("Socket write error");
-
-            					total_sent += sent;
-            				}
-            			}
-
-            			if (result.get_status() == status_t::eof)
-            				return; // done
-
-            			break;
-            		}
-                    default: break;
-                    }
-            	}
+                client_sock->write_all(header_section);
+                write_response_body(*client_sock, response);
+                return;
             }
 
             client_sock->close();
