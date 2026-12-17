@@ -554,6 +554,18 @@ TEST_CASE("HTTP headers container add/find/contains") {
 	REQUIRE(copy.value("content-type") == "text/plain");
 }
 
+TEST_CASE("HTTP response headers are serialized once without caller Content-Length") {
+	const std::vector<netkit::http::server::header> response_headers{
+		{"X-Trace", "first"},
+		{"Content-Length", "999"},
+		{"x-trace", "second"},
+		{"content-length", "1000"},
+	};
+
+	REQUIRE(netkit::http::server::detail::serialize_response_headers(response_headers) ==
+		"X-Trace: first\r\nx-trace: second\r\n");
+}
+
 TEST_CASE("DNS record data equality operators") {
 	netkit::dns::cname_record_data a{"example.com"};
 	netkit::dns::cname_record_data b{"example.com"};

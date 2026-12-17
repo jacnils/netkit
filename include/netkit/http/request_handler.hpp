@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <fstream>
 #include <ranges>
+#include <sstream>
 
 #include <netkit/tcp/tcp_stream.hpp>
 #include <netkit/body/buffer_body.hpp>
@@ -31,6 +32,19 @@
 #include <netkit/stream/utility.hpp>
 
 namespace netkit::http::server {
+    namespace detail {
+        template <typename HeaderRange>
+        std::string serialize_response_headers(const HeaderRange& headers) {
+            std::ostringstream output;
+            for (const auto& header : headers) {
+                if (netkit::http::header_name{header.name} == "content-length")
+                    continue;
+                output << header.name << ": " << header.data << "\r\n";
+            }
+            return output.str();
+        }
+    }
+
     template <typename S = server_settings>
     class request_handler : public basic_request_handler<> {
 	    static std::vector<cookie> get_cookies_from_request(const std::string& cookie_header) {
@@ -256,9 +270,6 @@ namespace netkit::http::server {
             if (!response.location.empty())
                 header_section << "Location: " << response.location << "\r\n";
 
-            for (const auto& header : response.headers)
-                header_section << header.name << ": " << header.data << "\r\n";
-
             if (response.redirection == redirect_type::temporary)
                 header_section << "Cache-Control: no-cache\r\n";
             else if (response.redirection == redirect_type::permanent)
@@ -319,10 +330,7 @@ namespace netkit::http::server {
                 header_section << "Set-Cookie: " << cookie
                     << "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; \r\n";
 
-            for (const auto& header : response.headers) {
-                if (header.name != "Content-Length")
-                    header_section << header.name << ": " << header.data << "\r\n";
-            }
+            header_section << detail::serialize_response_headers(response.headers);
 
             if (close)
                 header_section << "Connection: close\r\n";
