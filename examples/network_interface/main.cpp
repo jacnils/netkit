@@ -10,7 +10,14 @@
  *  @brief A clone of the 'ifconfig' command that lists network interfaces and their addresses.
  */
 #include <iostream>
+#include <stdio.h>
 #include <netkit/netkit.hpp>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 const std::string RESET = "\033[0m";
 const std::string BOLD = "\033[1m";
@@ -33,7 +40,11 @@ int main(int argc, char** argv) {
     bool skip_no_ipv6 = false;
     bool skip_loopback_interfaces = false;
 
+#ifdef _WIN32
+    bool is_stdout_terminal = _isatty(_fileno(stdout));
+#else
     bool is_stdout_terminal = isatty(STDOUT_FILENO);
+#endif
     if (!is_stdout_terminal) {
         use_color = false;
     }
