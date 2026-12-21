@@ -55,6 +55,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DNETKIT_ENABLE_TESTS=OFF
+          -DNETKIT_BUILD_EXAMPLES=ON
           -DCMAKE_PREFIX_PATH=${{ env.CMAKE_PREFIX_PATH }}
           -S ${{ github.workspace }}
 

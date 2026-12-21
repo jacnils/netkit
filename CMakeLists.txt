@@ -12,8 +12,6 @@ option(NETKIT_ENABLE_HTTP "Enable netkit's HTTP abstractions" ON)
 option(NETKIT_ENABLE_DNS "Enable netkit's DNS features" ON)
 option(NETKIT_WOLFSSL_DEBUG "Enable WolfSSL debugging" OFF)
 option(NETKIT_BUILD_SHARED "Build netkit as a shared library" ON)
-option(NETKIT_BUILD_SHARED_WOLFSSL "Build WolfSSL as a shared library" OFF)
-option(NETKIT_USE_SYSTEM_WOLFSSL "Use system WolfSSL if found (not recommended)" OFF)
 option(NETKIT_BUILD_EXAMPLES "Build netkit's examples" OFF)
 option(NETKIT_BUILD_MODULES "Build netkit's C++23 module interface (experimental)" OFF)
 option(NETKIT_BUILD_C_BINDINGS "Build netkit C bindings" ON)
@@ -191,63 +189,63 @@ if (NETKIT_ENABLE_WOLFSSL)
         set(WOLFSSL_USER_SETTINGS_FILE "" CACHE STRING "" FORCE)
     endif()
 
-    find_package(wolfSSL QUIET)
-
-    if (NOT wolfSSL_FOUND OR NETKIT_DKP OR NETKIT_WOLFSSL_DEBUG
-        OR NOT NETKIT_USE_SYSTEM_WOLFSSL)
-
-        message(STATUS "Building wolfSSL from source...")
-
-        include(FetchContent)
-
-        set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-        if (NETKIT_BUILD_SHARED_WOLFSSL)
-            set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
-        endif()
-
+    message(STATUS "Building private static wolfSSL from source...")
+    include(FetchContent)
+    block()
+        set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+        set(BUILD_SHARED_LIBS OFF)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
         set(WOLFSSL_CRYPT_TESTS OFF CACHE BOOL "" FORCE)
         set(WOLFSSL_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(WOLFSSL_ALT_CERT_CHAINS ON CACHE BOOL "" FORCE)
-
         if (NETKIT_WOLFSSL_DEBUG)
-            message(STATUS "Compiling wolfSSL with DEBUG_WOLFSSL")
             set(DEBUG_WOLFSSL ON CACHE BOOL "" FORCE)
             add_compile_definitions(DEBUG_WOLFSSL)
         endif()
-
         FetchContent_Declare(
             wolfssl
             GIT_REPOSITORY https://github.com/wolfSSL/wolfssl.git
             GIT_TAG v5.9.2-stable
+            EXCLUDE_FROM_ALL
         )
-
         FetchContent_MakeAvailable(wolfssl)
-
-        set(WOLFSSL_TARGET wolfssl)
-
-        set_target_properties(wolfssl PROPERTIES
-            POSITION_INDEPENDENT_CODE ON
-        )
-
-        if (NETKIT_DKP)
-            target_include_directories(wolfssl PRIVATE
-                "${CMAKE_CURRENT_SOURCE_DIR}/include/netkit/stream/wolfssl"
-            )
-        endif()
-    else()
-        set(WOLFSSL_TARGET wolfssl::wolfssl)
-    endif()
+    endblock()
 
     if (NETKIT_DKP)
-        target_include_directories(netkit PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/netkit/stream/wolfssl>
-        )
+        target_include_directories(wolfssl PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/netkit/stream/wolfssl")
+        target_include_directories(netkit PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/netkit/stream/wolfssl")
+        target_compile_definitions(netkit PRIVATE WOLFSSL_USER_SETTINGS)
+    endif()
 
-        target_compile_definitions(netkit PUBLIC WOLFSSL_USER_SETTINGS)
+    if (NETKIT_BUILD_SHARED)
+        target_link_libraries(netkit PRIVATE $<BUILD_INTERFACE:wolfssl>)
+        if (APPLE)
+            target_link_options(netkit PRIVATE "LINKER:-load_hidden,$<TARGET_FILE:wolfssl>")
+        elseif (UNIX)
+            target_link_options(netkit PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:wolfssl>")
+        endif()
+    else()
+        add_dependencies(netkit wolfssl)
+        target_sources(netkit PRIVATE $<TARGET_OBJECTS:wolfssl>)
+        target_include_directories(netkit PRIVATE
+            $<TARGET_PROPERTY:wolfssl,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(netkit PRIVATE
+            $<TARGET_PROPERTY:wolfssl,INTERFACE_COMPILE_DEFINITIONS>)
+        if (NOT NETKIT_DKP)
+            find_package(Threads REQUIRED)
+            target_link_libraries(netkit PUBLIC Threads::Threads)
+            if (UNIX)
+                target_link_libraries(netkit PUBLIC m)
+            endif()
+            if (APPLE)
+                target_link_libraries(netkit PUBLIC "-framework Security")
+            endif()
+        endif()
     endif()
 
     target_compile_definitions(netkit PUBLIC NETKIT_WOLFSSL)
-    target_link_libraries(netkit PUBLIC ${WOLFSSL_TARGET})
 
     message(STATUS "wolfSSL enabled in netkit")
 endif()
@@ -339,6 +337,7 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
         PATTERN "*.h"
         PATTERN "*.hpp"
         PATTERN "*.hxx"
+        PATTERN "user_settings.h" EXCLUDE
 )
 
 include(CMakePackageConfigHelpers)
@@ -372,37 +371,7 @@ else()
     )
 endif()
 
-if (NETKIT_DKP AND NETKIT_ENABLE_WOLFSSL)
-    install(
-        FILES
-            ${CMAKE_CURRENT_SOURCE_DIR}/include/netkit/stream/wolfssl/user_settings.h
-        DESTINATION
-        include/wolfssl/wolfcrypt/
-    )
-endif()
-
-function(netkit_copy_dll target)
-    if (NOT WIN32 OR NOT NETKIT_BUILD_SHARED)
-        return()
-    endif()
-
-    add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:netkit>"
-            "$<TARGET_FILE_DIR:${target}>"
-
-            VERBATIM
-    )
-
-    if (TARGET wolfssl::wolfssl AND NOT NETKIT_BUILD_SHARED_WOLFSSL)
-        add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:wolfssl::wolfssl>"
-                "$<TARGET_FILE_DIR:${target}>"
-                VERBATIM
-        )
-    endif()
-endfunction()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/netkitCopyDll.cmake)
 
 install(EXPORT netkitTargets
         FILE netkitTargets.cmake
@@ -413,6 +382,7 @@ install(EXPORT netkitTargets
 install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/netkitConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/netkitConfigVersion.cmake"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/netkitCopyDll.cmake"
         DESTINATION lib/cmake/netkit
 )
 

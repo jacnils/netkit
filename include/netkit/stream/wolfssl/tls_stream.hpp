@@ -5,8 +5,9 @@
 #include <netkit/export.hpp>
 #include <netkit/tcp/tcp_stream.hpp>
 #include <netkit/stream/tls_stream_enum.hpp>
-#include <wolfssl/options.h>
-#include <wolfssl/ssl.h>
+
+struct WOLFSSL_CTX;
+struct WOLFSSL;
 
 namespace netkit::stream {
 class NETKIT_API tls_stream : public netkit::stream::basic_stream {

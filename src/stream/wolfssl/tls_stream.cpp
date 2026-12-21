@@ -12,6 +12,8 @@
 #include <netkit/except.hpp>
 #include <netkit/stream/wolfssl/tls_stream.hpp>
 #include <utility>
+#include <wolfssl/options.h>
+#include <wolfssl/ssl.h>
 
 #ifdef NETKIT_WINDOWS
 #include <netkit/crypto/windows/certs.hpp>

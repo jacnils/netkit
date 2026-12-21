@@ -132,6 +132,8 @@ Former goals which we have since shifted away from:
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
 Copyright (c) 2025-2026 Jacob Nilsson
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+Please note that any distributed builds with WolfSSL support may require the project to be
+GPLv3 licensed. Please refer to the WolfSSL project for more licensing information.

@@ -1,10 +1,9 @@
 #pragma once
 
-#include "netkit/udp/async_udp_datagram.hpp"
-
 #include <netkit/export.hpp>
 #include <netkit/io/task.hpp>
 #include <netkit/socket/addr.hpp>
+#include <netkit/platform/socket.hpp>
 #include <span>
 
 namespace netkit::datagram {

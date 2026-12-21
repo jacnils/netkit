@@ -14,6 +14,8 @@
 #include <netkit/tcp/async_tcp_stream.hpp>
 #include <netkit/platform/socket.hpp>
 #include <utility>
+#include <wolfssl/options.h>
+#include <wolfssl/ssl.h>
 
 #ifdef NETKIT_WINDOWS
 #include <netkit/crypto/windows/certs.hpp>

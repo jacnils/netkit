@@ -13,8 +13,8 @@
 #include <netkit/http/client.hpp>
 
 int main(int argc, char** argv) {
-    netkit::socket::addr addr{"www.google.com", 443, netkit::socket::addr_type::hostname};
-    netkit::http::client client(addr, netkit::http::scheme::https);
+    netkit::socket::addr addr{"www.google.com", 80, netkit::socket::addr_type::hostname};
+    netkit::http::client client(addr, netkit::http::scheme::http);
 
     auto response = client.get("/");
     auto read_body = response.body->read_all();
