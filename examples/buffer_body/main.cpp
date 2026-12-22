@@ -12,7 +12,7 @@
 #include <iostream>
 #include <fstream>
 #include <string_view>
-#include <netkit/netkit.hpp>
+#include <netkit/body/buffer_body.hpp>
 
 int main() {
 	std::string test_string = "this_is_a_test_string";

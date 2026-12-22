@@ -11,7 +11,9 @@
  */
 #include <iostream>
 #include <fstream>
-#include <netkit/netkit.hpp>
+#include <unordered_map>
+#include <netkit/body/buffer_body.hpp>
+#include <netkit/http/multipart_reader.hpp>
 
 struct request {
 	std::unordered_map<std::string, std::string> headers;

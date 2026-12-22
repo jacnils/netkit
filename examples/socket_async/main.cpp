@@ -1,7 +1,7 @@
 #include <iostream>
 #include <fstream>
 #include <string>
-#include <netkit/netkit.hpp>
+#include <netkit/tcp/async_tcp_stream.hpp>
 #ifdef NETKIT_DKP
 #include <ogc/system.h>
 #include <gccore.h>

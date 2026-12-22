@@ -1,6 +1,8 @@
 #include <iostream>
 #include <filesystem>
-#include <netkit/netkit.hpp>
+#include <netkit/http/async_server.hpp>
+#include <netkit/body/async_buffer_body.hpp>
+#include <netkit/body/async_file_body.hpp>
 
 struct server_settings {
     int port{8080};

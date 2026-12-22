@@ -1,7 +1,8 @@
 #include <iostream>
 #include <fstream>
 #include <string>
-#include <netkit/netkit.hpp>
+#include <netkit/tcp/async_tcp_stream.hpp>
+#include <netkit/tcp/async_tcp_server.hpp>
 
 netkit::io::task<>
 handle_client(netkit::io::io_context& ctx, std::unique_ptr<netkit::tcp::async_tcp_stream> client) {

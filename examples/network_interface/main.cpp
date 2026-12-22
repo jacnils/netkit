@@ -11,7 +11,7 @@
  */
 #include <iostream>
 #include <stdio.h>
-#include <netkit/netkit.hpp>
+#include <netkit/network/network_interface.hpp>
 
 #ifdef _WIN32
 #include <io.h>

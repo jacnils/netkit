@@ -11,7 +11,9 @@
  */
 #include <iostream>
 #include <filesystem>
-#include <netkit/netkit.hpp>
+#include <netkit/http/sync_server.hpp>
+#include <netkit/body/buffer_body.hpp>
+#include <netkit/body/file_body.hpp>
 
 struct server_settings {
     int port{8080};
