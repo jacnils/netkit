@@ -150,11 +150,11 @@ namespace netkit::utility {
         return encode_base64(std::vector<uint8_t>(data.begin(), data.end()));
     }
     /**
-     * @brief Base64-decodes an input string_view into a string.
+     * @brief Base64-decodes an input string into a string.
      * @param data Base64-encoded data.
      * @return Decoded string.
      */
-    inline std::string decode_base64_string(const std::string_view& data) {
+    inline std::string decode_base64_string(const std::string& data) {
         const auto decoded = decode_base64(data);
         return std::string(decoded.begin(), decoded.end());
     }
