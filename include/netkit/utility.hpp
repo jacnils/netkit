@@ -130,15 +130,32 @@ namespace netkit::utility {
      */
     NETKIT_API std::string get_standard_cache_location();
     /**
-     * @brief base64-encodes an input string
-     * @param data Data to encode
-     * @return base64-encoded string
+     * @brief Base64-encodes an input string.
+     * @param data Data to encode.
+     * @return Base64-encoded string.
      */
     NETKIT_API std::string encode_base64(const std::vector<uint8_t>& data);
     /**
-     * @brief base64-decodes an input string_view
-     * @param data Constant string_view reference containing the base64-encoded data to decode
-     * @return std::vector<uint8_t> vector containing decoded data.
+     * @brief Base64-decodes an input string_view.
+     * @param data Base64-encoded data.
+     * @return Decoded bytes.
      */
     NETKIT_API std::vector<uint8_t> decode_base64(const std::string_view& data);
+    /**
+     * @brief Base64-encodes an input string.
+     * @param data Data to encode.
+     * @return Base64-encoded string.
+     */
+    inline std::string encode_base64(const std::string& data) {
+        return encode_base64(std::vector<uint8_t>(data.begin(), data.end()));
+    }
+    /**
+     * @brief Base64-decodes an input string_view into a string.
+     * @param data Base64-encoded data.
+     * @return Decoded string.
+     */
+    inline std::string decode_base64_string(const std::string_view& data) {
+        const auto decoded = decode_base64(data);
+        return std::string(decoded.begin(), decoded.end());
+    }
 }
