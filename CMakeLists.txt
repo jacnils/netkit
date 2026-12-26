@@ -31,8 +31,7 @@ endif()
 
 # we can only have static builds with devkitpro
 if (NETKIT_DKP)
-    set(NETKIT_LIB_TYPE STATIC
-            include/netkit/http/client.hpp)
+    set(NETKIT_LIB_TYPE STATIC)
 endif()
 
 # for gcc
