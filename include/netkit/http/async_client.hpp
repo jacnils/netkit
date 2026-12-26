@@ -45,9 +45,7 @@ namespace netkit::http {
             if (scheme_ == scheme::https) {
                 auto tls =
                     std::make_unique<stream::async_tls_stream>(
-                        std::move(sockstream),
-                        stream::version::TLS_1_3,
-                        stream::verification::none
+                        std::move(sockstream)
                     );
 
                 co_await tls->perform_handshake();
