@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <coroutine>
 #include <exception>
 #include <iostream>
@@ -35,6 +36,7 @@ public:
 	struct promise_type : promise_return<T> {
 		std::exception_ptr exception;
 		std::coroutine_handle<> continuation{};
+		std::atomic<bool> handoff{false};
 		std::shared_ptr<cancellation_token> cancellation_token_{};
 
 		task get_return_object() {
@@ -53,11 +55,11 @@ public:
 					return false;
 				}
 
-				std::coroutine_handle<> await_suspend(handle_type h) noexcept {
-					if (auto _continuation = h.promise().continuation)
-						return _continuation;
+				void await_suspend(handle_type h) noexcept {
+					auto _continuation = h.promise().continuation;
 
-					return std::noop_coroutine();
+					if (h.promise().handoff.exchange(true, std::memory_order_acq_rel) && _continuation)
+						_continuation.resume();
 				}
 
 				void await_resume() noexcept {}
@@ -81,9 +83,12 @@ public:
 			return handle_.done();
 		}
 
-		std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
-			handle_.promise().continuation = caller;
-			return handle_;
+		bool await_suspend(std::coroutine_handle<> caller) noexcept {
+			auto& promise = handle_.promise();
+			promise.continuation = caller;
+			handle_.resume();
+
+			return !promise.handoff.exchange(true, std::memory_order_acq_rel);
 		}
 
 		auto await_resume() {
