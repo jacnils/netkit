@@ -4,7 +4,7 @@
 [![CMake for Nintendo Wii](https://github.com/jacnils/netkit/actions/workflows/devkitppc.yml/badge.svg)](https://github.com/jacnils/netkit/actions/workflows/devkitppc.yml)
 [![CodeFactor](https://www.codefactor.io/repository/github/netkitcpp/netkit/badge/master)](https://www.codefactor.io/repository/github/netkitcpp/netkit/overview/master)
 
-[Docs](https://jacnils.github.io/netkit) [Wii HTTPS client showcase](https://www.youtube.com/watch?v=24BDbhny-eA)
+[Docs](https://netkitcpp.github.io/netkit) [Wii HTTPS client showcase](https://www.youtube.com/watch?v=24BDbhny-eA)
 
 C++23 cross-platform networking toolkit library providing (a)sync socket and protocol abstractions.
 
